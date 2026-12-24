@@ -399,14 +399,15 @@ func (m Model) hailSummary() string {
 		api.HailNone:     valueStyle.Foreground(vgaLGreen),
 		api.HailLow:      valueStyle,
 		api.HailModerate: valueStyle.Foreground(vgaYellow),
-		api.HailHigh:     valueStyle.Foreground(vgaLRed).Blink(true),
+		api.HailHigh:     valueStyle.Foreground(vgaLRed),
 	}
 	// Acá va lo de hoy y mañana temprano; el popup muestra las 48 h.
-	top := o.MaxWithin(24 * time.Hour)
-	add(base, "MODELOS ")
+	peak := o.PeakWithin(24 * time.Hour)
+	top := peak.Peak
+	add(base, "MODELOS 24h ")
 	add(styles[top], top.String())
-	if eps := o.Episodes(max(top, api.HailLow)); len(eps) > 0 && top > api.HailNone {
-		if l := " " + eps[0].Label(o.Hours[0].Time); width()+lipgloss.Width(l) <= room-5 {
+	if top > api.HailNone {
+		if l := " " + peak.Label(o.Hours[0].Time); width()+lipgloss.Width(l) <= room-5 {
 			add(valueStyle, l)
 		}
 	}

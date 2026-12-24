@@ -353,7 +353,7 @@ func TestGetStations(t *testing.T) {
 	if err != nil || len(st) != 2 {
 		t.Fatalf("st=%+v err=%v", st, err)
 	}
-	if st[0].ICAO != "SACO" || st[0].Name != "Cordoba" || !st[0].HailAt.IsZero() {
+	if st[0].Dir != "N" || st[1].Dir != "S" || st[0].ICAO != "SACO" || st[0].Name != "Cordoba" || !st[0].HailAt.IsZero() {
 		t.Errorf("la más cercana: %+v", st[0])
 	}
 	if st[1].Raw != "r1" || st[1].HailAt.IsZero() || st[1].ThunderAt.IsZero() {

@@ -16,11 +16,12 @@ import (
 
 // Tipos de entrada.
 const (
-	Celda   = "celda"   // el radar ve un núcleo encima o llegando
-	Aviso   = "aviso"   // aviso a corto plazo del SMN sobre la ciudad
-	Modelos = "modelos" // los modelos dan riesgo moderado o alto en 24 h
-	Metar   = "metar"   // un aeropuerto cercano reportó granizo
-	Usuario = "usuario" // lo que la persona vio: nada / lluvia fuerte / granizo
+	Pronostico = "pronostico" // riesgo por hora, incluso sin avisos
+	Celda      = "celda"      // el radar ve un núcleo encima o llegando
+	Aviso      = "aviso"      // aviso a corto plazo del SMN sobre la ciudad
+	Modelos    = "modelos"    // los modelos dan riesgo moderado o alto en 24 h
+	Metar      = "metar"      // un aeropuerto cercano reportó granizo
+	Usuario    = "usuario"    // lo que la persona vio: nada / lluvia fuerte / granizo
 )
 
 // Entry es un renglón del registro.

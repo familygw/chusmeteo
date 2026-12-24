@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"time"
 
 	"chusmeteo/internal/api"
@@ -56,12 +57,27 @@ func (m Model) snapshot() map[string]any {
 		if nc.Moving {
 			c["hacia"], c["kmh"] = nc.Toward, round1(nc.SpeedKmh)
 		}
+		if !nc.NoCoverage && len(nc.Tracks) > 0 {
+			c["cantidad"] = len(nc.Tracks)
+			var tracks []map[string]any
+			for _, tr := range nc.Tracks[:min(3, len(nc.Tracks))] {
+				item := map[string]any{"km": round1(tr.Km), "dir": tr.Dir, "nivel": tr.Level, "cuadros": tr.Frames, "encima_nivel": tr.OverLevel}
+				if tr.Toward != "" {
+					item["hacia"], item["kmh"] = tr.Toward, round1(tr.SpeedKmh)
+				}
+				if !tr.ETA.IsZero() {
+					item["eta"], item["eta_nivel"] = tr.ETA, tr.ETALevel
+				}
+				tracks = append(tracks, item)
+			}
+			c["nucleos"] = tracks
+		}
 		s["celdas"] = c
 	}
 	if o := m.hail.outlook; o != nil && len(o.Hours) > 0 {
 		h := o.Hours[0]
 		s["modelos"] = map[string]any{"riesgo_24h": o.MaxWithin(24 * time.Hour).String(), "riesgo_ahora": h.Risk.String(),
-			"cape": h.CAPE, "isoterma_m": h.FreezingLevel, "ship": round1(h.SHIP), "ensamble": round1(h.Prob),
+			"cape": h.CAPE, "isoterma_m": h.FreezingLevel, "ship": round1(h.SHIP), "ensamble": h.Prob, "miembros": h.Members,
 			"modelos_con_riesgo": h.Votes, "modelos": h.Models}
 	}
 	city, _ := m.cityAlerts()
@@ -115,22 +131,38 @@ func (m Model) logAlerts() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// logForecast conserva también las horas sin alerta para detectar omisiones.
+// Las horas de Open-Meteo representan la hora local de la ciudad, sin zona.
+func (m Model) logForecast() tea.Cmd {
+	o := m.hail.outlook
+	if o == nil || len(o.Hours) == 0 {
+		return nil
+	}
+	id := fmt.Sprintf("%.4f,%.4f/%s", m.loc.Latitude, m.loc.Longitude, o.Hours[0].Time.Format("2006-01-02T15"))
+	if !m.once("pronostico:" + id) {
+		return nil
+	}
+	risks := make(map[string]string, len(o.Hours))
+	for _, h := range o.Hours {
+		risks[h.Time.Format("2006-01-02T15:04")] = h.Risk.String()
+	}
+	return m.logCmd(registro.Pronostico, map[string]any{"id": id, "riesgo_por_hora": risks})
+}
+
 // logModels: una vez por día y por nivel, cuando los modelos dan moderado o alto.
 func (m Model) logModels() tea.Cmd {
 	o := m.hail.outlook
 	if o == nil || len(o.Hours) == 0 {
 		return nil
 	}
-	risk := o.MaxWithin(24 * time.Hour)
-	if risk < api.HailModerate || !m.once("modelos:"+m.loc.Name+m.now.Format("2006-01-02")+risk.String()) {
+	e := o.PeakWithin(24 * time.Hour)
+	risk := e.Peak
+	if risk < api.HailModerate || !m.once(fmt.Sprintf("modelos:%.4f,%.4f/%s/%s", m.loc.Latitude, m.loc.Longitude, o.Hours[0].Time.Format("2006-01-02"), risk)) {
 		return nil
 	}
-	data := map[string]any{"riesgo": risk.String(), "ship_max": round1(o.MaxSHIP), "ensamble_max": round1(o.MaxProb),
-		"explicito": o.Explicit, "no_coinciden": o.Disagree}
-	for _, e := range o.Episodes(api.HailModerate) {
-		data["desde"], data["hasta"] = e.From.Format("2006-01-02T15:04"), e.To.Format("2006-01-02T15:04")
-		break // el primer tramo
-	}
+	data := map[string]any{"riesgo": risk.String(), "ship_max": round1(e.SHIP), "ensamble_max": e.Prob,
+		"explicito": e.Explicit, "no_coinciden": e.Disagree,
+		"desde": e.From.Format("2006-01-02T15:04"), "hasta": e.To.Format("2006-01-02T15:04")}
 	return m.logCmd(registro.Modelos, data)
 }
 

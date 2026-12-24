@@ -50,11 +50,14 @@ type HailHour struct {
 	FreezingLevel float64 // metros
 	Explicit      bool    // ICON pronostica granizo (96/99)
 	Risk          HailRisk
-	SHIP          float64 // Significant Hail Parameter más alto entre los modelos (0 si no se pudo calcular)
-	Models        int     // modelos con datos para esta hora
-	Votes         int     // de esos, cuántos ven algún riesgo
-	Prob          float64 // fracción del ensamble que ve tormenta (-1 sin dato)
-	Downgraded    bool    // el ensamble casi no ve tormenta y bajamos un escalón
+	ModelRisk     HailRisk // antes del ajuste del ensamble
+	SHIP          float64  // Significant Hail Parameter más alto entre los modelos (0 si no se pudo calcular)
+	Models        int      // modelos con datos para esta hora
+	Votes         int      // de esos, cuántos ven algún riesgo
+	Members       int      // miembros con datos válidos en esta ventana
+	Prob          float64  // fracción del ensamble que ve tormenta (-1 sin dato)
+	Disagree      bool     // desacuerdo en esta hora
+	Downgraded    bool     // el ensamble casi no ve tormenta y bajamos un escalón
 }
 
 // ModelPeak resume lo que vio un modelo en todo el período.
@@ -66,6 +69,8 @@ type ModelPeak struct {
 
 // HailOutlook resume las próximas horas.
 type HailOutlook struct {
+	Area *HailArea // comparación a la hora del primer máximo local
+
 	Hours    []HailHour
 	Max      HailRisk
 	MaxCAPE  float64
@@ -79,15 +84,25 @@ type HailOutlook struct {
 	MaxSHIP  float64
 }
 
-// MaxWithin: el riesgo más alto en las próximas d horas (desde la primera del pronóstico).
-func (o *HailOutlook) MaxWithin(d time.Duration) HailRisk {
-	var r HailRisk
-	for _, h := range o.Hours {
-		if h.Time.Sub(o.Hours[0].Time) < d {
-			r = max(r, h.Risk)
+// PeakWithin devuelve el primer tramo de riesgo máximo dentro del horizonte.
+// Recorta el tramo antes de calcular sus estadísticas.
+func (o *HailOutlook) PeakWithin(d time.Duration) Episode {
+	var peak Episode
+	for i, h := range o.Hours {
+		if h.Time.Sub(o.Hours[0].Time) >= d {
+			break
+		}
+		if i == 0 || h.Risk > peak.Peak {
+			peak = newEpisode(h)
+		} else if h.Risk == peak.Peak && h.Time.Sub(peak.To) == time.Hour {
+			peak.extend(h)
 		}
 	}
-	return r
+	return peak
+}
+
+func (o *HailOutlook) MaxWithin(d time.Duration) HailRisk {
+	return o.PeakWithin(d).Peak
 }
 
 // Window devuelve la primera y la última hora con riesgo >= r (ok=false si no hay).
@@ -105,27 +120,37 @@ func (o *HailOutlook) Window(r HailRisk) (from, to time.Time, ok bool) {
 
 // Episode es un tramo continuo de horas con riesgo, con su pico.
 type Episode struct {
-	From, To time.Time
-	Peak     HailRisk
-	Prob     float64 // mayor fracción del ensamble con tormenta en el tramo (sólo vale si Outlook.Members > 0)
-	SHIP     float64 // SHIP más alto del tramo
+	From, To           time.Time
+	Peak               HailRisk
+	Prob               float64 // mayor fracción del ensamble con tormenta en el tramo (sólo vale si Outlook.Members > 0)
+	Explicit, Disagree bool
+	SHIP               float64 // SHIP más alto del tramo
 }
 
-// Episodes agrupa las horas con riesgo >= r; une tramos separados por una sola hora.
+func newEpisode(h HailHour) Episode {
+	return Episode{From: h.Time, To: h.Time, Peak: h.Risk, Prob: h.Prob, SHIP: h.SHIP, Explicit: h.Explicit, Disagree: h.Disagree}
+}
+
+func (e *Episode) extend(h HailHour) {
+	e.To = h.Time
+	e.Explicit = e.Explicit || h.Explicit
+	e.Disagree = e.Disagree || h.Disagree
+	e.Prob = max(e.Prob, h.Prob)
+	e.SHIP = max(e.SHIP, h.SHIP)
+}
+
+// Episodes agrupa horas consecutivas sin rellenar huecos ni cambios de nivel.
 func (o *HailOutlook) Episodes(r HailRisk) []Episode {
 	var eps []Episode
 	for _, h := range o.Hours {
 		if h.Risk < r {
 			continue
 		}
-		if n := len(eps); n > 0 && h.Time.Sub(eps[n-1].To) <= 2*time.Hour {
-			eps[n-1].To = h.Time
-			eps[n-1].Peak = max(eps[n-1].Peak, h.Risk)
-			eps[n-1].Prob = max(eps[n-1].Prob, h.Prob)
-			eps[n-1].SHIP = max(eps[n-1].SHIP, h.SHIP)
+		if n := len(eps); n > 0 && h.Risk == eps[n-1].Peak && h.Time.Sub(eps[n-1].To) == time.Hour {
+			eps[n-1].extend(h)
 			continue
 		}
-		eps = append(eps, Episode{From: h.Time, To: h.Time, Peak: h.Risk, Prob: h.Prob, SHIP: h.SHIP})
+		eps = append(eps, newEpisode(h))
 	}
 	return eps
 }
@@ -192,7 +217,7 @@ func EstimateHail(in HailInputs) HailRisk {
 	if freezingLevel > 0 && freezingLevel < 3800 && cape >= 600 && r < HailHigh {
 		r++
 	}
-	// Sin tormenta ni chaparrones en el pronóstico, como mucho "bajo".
+	// Sin tormenta ni chaparrones en el pronóstico, baja un escalón.
 	if code < 80 && r > HailLow {
 		r--
 	}
@@ -285,15 +310,93 @@ func GetHailOutlook(ctx context.Context, loc Location) (*HailOutlook, error) {
 	ensCh := make(chan *ensemble, 1)
 	go func() { ensCh <- getEnsemble(ctx, loc) }()
 
-	var resp struct {
-		Elevation float64 `json:"elevation"`
-		Hourly    columns `json:"hourly"`
-	}
-	if err := getJSON(ctx, forecastURL+"?"+q.Encode(), &resp); err != nil {
+	points, err := hailPoints(ctx, q, loc)
+	if err != nil {
 		return nil, fmt.Errorf("modelos: %w", err)
 	}
-	ens := <-ensCh
+	local, err := pointOutlook(points[0], <-ensCh)
+	if err != nil {
+		return nil, err
+	}
+	if len(points) == 5 {
+		local.Area = compareArea(local, points)
+	}
+	return local, nil
+}
 
+type hailPoint struct {
+	Elevation float64 `json:"elevation"`
+	Offset    int     `json:"utc_offset_seconds"`
+	Hourly    columns `json:"hourly"`
+}
+
+const HailRadiusKm = 25
+
+// HailArea compara el mismo instante y el mismo método en los cinco puntos.
+// El ensamble sólo se pide en el centro, por eso acá usamos el riesgo previo al ajuste.
+type HailArea struct {
+	Time   time.Time
+	Center HailRisk
+	Nearby map[string]HailRisk
+}
+
+func hailPoints(ctx context.Context, q url.Values, loc Location) ([]hailPoint, error) {
+	lat, lon := q.Get("latitude"), q.Get("longitude")
+	dy := HailRadiusKm / 111.2
+	dx := dy / math.Cos(loc.Latitude*math.Pi/180)
+	if math.Abs(loc.Latitude)+dy < 90 && math.Abs(loc.Longitude)+dx < 180 {
+		q.Set("latitude", fmt.Sprintf("%s,%.4f,%s,%.4f,%s", lat, loc.Latitude+dy, lat, loc.Latitude-dy, lat))
+		q.Set("longitude", fmt.Sprintf("%s,%s,%.4f,%s,%.4f", lon, lon, loc.Longitude+dx, lon, loc.Longitude-dx))
+		var points []hailPoint
+		if err := getJSON(ctx, forecastURL+"?"+q.Encode(), &points); err == nil && len(points) == 5 && len(points[0].Hourly) > 0 {
+			return points, nil
+		}
+		// Si la consulta regional falla, mantenemos el pronóstico local.
+		q.Set("latitude", lat)
+		q.Set("longitude", lon)
+	}
+	var one hailPoint
+	if err := getJSON(ctx, forecastURL+"?"+q.Encode(), &one); err != nil {
+		return nil, err
+	}
+	return []hailPoint{one}, nil
+}
+
+// FirstPeak devuelve la primera hora con el riesgo local máximo.
+func (o *HailOutlook) FirstPeak() HailHour {
+	for _, h := range o.Hours {
+		if h.Risk == o.Max {
+			return h
+		}
+	}
+	return HailHour{}
+}
+
+func compareArea(local *HailOutlook, points []hailPoint) *HailArea {
+	peak := local.FirstPeak()
+	area := &HailArea{Time: peak.Time, Center: peak.ModelRisk, Nearby: map[string]HailRisk{}}
+
+	for i, dir := range []string{"N", "E", "S", "O"} {
+		p := points[i+1]
+		other, err := pointOutlook(p, nil)
+		if err != nil {
+			continue
+		}
+		at := peak.Time.Add(time.Duration(p.Offset-points[0].Offset) * time.Second)
+		for _, h := range other.Hours {
+			if h.Time.Equal(at) {
+				area.Nearby[dir] = h.ModelRisk
+				break
+			}
+		}
+	}
+	if len(area.Nearby) == 0 {
+		return nil
+	}
+	return area
+}
+
+func pointOutlook(resp hailPoint, ens *ensemble) (*HailOutlook, error) {
 	times := resp.Hourly.times()
 	// Una "vista" por modelo con sus columnas ya parseadas.
 	type view struct {
@@ -338,11 +441,14 @@ func GetHailOutlook(ctx context.Context, loc Location) (*HailOutlook, error) {
 		for _, v := range views {
 			cape, okC := val(v.cape, i)
 			codeF, okW := val(v.code, i)
-			if !okC && !okW {
+			if !okC && (!okW || (codeF != 96 && codeF != 99)) {
 				continue // este modelo no tiene datos para esta hora
 			}
 			code := int(codeF)
 			in := HailInputs{Code: code, CAPE: cape, FreezingLevel: fzl, Shear: -1, Precip: -1}
+			if own, ok := val(v.fzl, i); ok && own > 0 {
+				in.FreezingLevel = own
+			}
 			if p, ok := val(v.prec, i); ok {
 				in.Precip = p
 			}
@@ -365,9 +471,9 @@ func GetHailOutlook(ctx context.Context, loc Location) (*HailOutlook, error) {
 			psfc, a6 := val(v.psfc, i)
 			if okC && a1 && a2 && a3 && a4 && a5 && a6 && in.Shear >= 0 {
 				ship = SHIP(SHIPInputs{CAPE: cape, DewPoint: dew, Pressure: psfc, T500: t500, T700: t700,
-					Z500: z500, Z700: z700, ShearKmh: in.Shear, FreezingAGL: fzl - resp.Elevation})
+					Z500: z500, Z700: z700, ShearKmh: in.Shear, FreezingAGL: in.FreezingLevel - resp.Elevation})
 				// SHIP mide el AMBIENTE; hace falta además que el modelo dispare lluvia.
-				if in.Precip != 0 {
+				if in.Precip > 0 {
 					switch {
 					case ship >= 1 && r < HailHigh:
 						r = HailHigh
@@ -379,7 +485,7 @@ func GetHailOutlook(ctx context.Context, loc Location) (*HailOutlook, error) {
 			explicit := code == 96 || code == 99
 
 			if len(risks) == 0 { // ICON va primero y es la referencia; si falta, el siguiente
-				hh.Code, hh.CAPE, hh.FreezingLevel = code, cape, fzl
+				hh.Code, hh.CAPE, hh.FreezingLevel = code, cape, in.FreezingLevel
 			}
 			hh.Explicit = hh.Explicit || explicit
 			hh.SHIP = max(hh.SHIP, ship)
@@ -400,16 +506,20 @@ func GetHailOutlook(ctx context.Context, loc Location) (*HailOutlook, error) {
 			hh.Risk = HailHigh // decisión directa de un modelo: no se discute
 		}
 		if top := slices.Max(risks); top >= HailModerate && hh.Risk < top {
+			hh.Disagree = true
 			o.Disagree = true
 		}
 		if len(risks) > 1 {
 			o.Crossed = true
 		}
+		hh.ModelRisk = hh.Risk
 		// Ensamble: si casi ningún miembro ve tormenta a esa hora, bajamos un escalón.
-		if p, ok := ens.prob(t); ok {
+		if ens != nil && ens.valid[t] > 0 {
+			hh.Members = ens.valid[t]
+			p := float64(ens.hits[t]) / float64(hh.Members)
 			hh.Prob = p
 			o.MaxProb = max(o.MaxProb, p)
-			if !hh.Explicit && hh.Risk >= HailModerate && p < 0.10 && ens.members >= 20 {
+			if !hh.Explicit && hh.Risk >= HailModerate && p < 0.10 && hh.Members >= 20 {
 				hh.Risk--
 				hh.Downgraded = true
 			}
@@ -498,18 +608,8 @@ func SHIP(in SHIPInputs) float64 {
 
 // ensemble: fracción de miembros que ven tormenta, por hora.
 type ensemble struct {
-	members int
-	byHour  map[time.Time]float64
-}
-
-// prob funciona también con receiver nil (sin ensamble): en Go se puede
-// llamar un método sobre un puntero nil mientras no se lo desreferencie.
-func (e *ensemble) prob(t time.Time) (float64, bool) {
-	if e == nil {
-		return 0, false
-	}
-	p, ok := e.byHour[t]
-	return p, ok
+	members     int
+	valid, hits map[time.Time]int
 }
 
 // getEnsemble pide los ensambles GEFS (30 miembros) y ECMWF (50). Cada miembro
@@ -530,42 +630,55 @@ func getEnsemble(ctx context.Context, loc Location) *ensemble {
 	if err := getJSON(ctx, ensembleURL+"?"+q.Encode(), &resp); err != nil {
 		return nil
 	}
-	times := resp.Hourly.times()
-	hits := make([]int, len(times))
-	e := &ensemble{byHour: map[time.Time]float64{}}
-	for key := range resp.Hourly {
-		// "cape_member07_ecmwf_ifs025_ensemble" -> su par es "precipitation_member07_...".
+	return summarizeEnsemble(resp.Hourly)
+}
+
+func summarizeEnsemble(hourly columns) *ensemble {
+	times := hourly.times()
+	e := &ensemble{valid: make(map[time.Time]int), hits: make(map[time.Time]int)}
+	for key := range hourly {
 		id, ok := strings.CutPrefix(key, "cape")
 		if !ok {
 			continue
 		}
-		cape, prec := resp.Hourly.floats(key), resp.Hourly.floats("precipitation"+id)
-		if _, ok := val(cape, 0); !ok || len(prec) == 0 {
-			continue
+		cape, prec := hourly.floats(key), hourly.floats("precipitation"+id)
+		used := false
+		for i, t := range times {
+			if t.IsZero() {
+				continue
+			}
+			// Admitimos un desfase de una hora entre miembros, pero cada
+			// corrida debe tener energía y lluvia juntas en una misma hora.
+			valid, hit := false, false
+			for k := max(0, i-1); k <= min(len(times)-1, i+1); k++ {
+				if times[k].Sub(t).Abs() > time.Hour {
+					continue
+				}
+				c, okC := val(cape, k)
+				p, okP := val(prec, k)
+				if !okC || !okP {
+					continue
+				}
+				valid = true
+				if c >= stormCAPE && p >= stormPrecip {
+					hit = true
+					break
+				}
+			}
+			if valid {
+				used = true
+				e.valid[t]++
+				if hit {
+					e.hits[t]++
+				}
+			}
 		}
-		e.members++
-		for i := range times {
-			var c, p float64
-			for k := i - 1; k <= i+1; k++ { // ±1 h: los miembros no coinciden al minuto
-				if v, ok := val(cape, k); ok {
-					c = max(c, v)
-				}
-				if v, ok := val(prec, k); ok {
-					p = max(p, v)
-				}
-			}
-			if c >= stormCAPE && p >= stormPrecip {
-				hits[i]++
-			}
+		if used {
+			e.members++
 		}
 	}
 	if e.members == 0 {
 		return nil
-	}
-	for i, t := range times {
-		if !t.IsZero() {
-			e.byHour[t] = float64(hits[i]) / float64(e.members)
-		}
 	}
 	return e
 }

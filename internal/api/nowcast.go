@@ -1,12 +1,14 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,7 +23,7 @@ import (
 // Viewer), con más detalle que el mapa nacional (zoom 7: ~1 km por píxel), y
 // hacemos lo que hace cualquier nowcasting simple:
 //  1. pasar cada cuadro a una grilla en km centrada en el usuario;
-//  2. estimar el desplazamiento entre dos cuadros (correlación cruzada);
+//  2. separar núcleos y asociarlos entre cuadros por forma y distancia;
 //  3. extrapolar en línea recta cada núcleo fuerte y ver si pasa por encima.
 //
 // Límites: las tormentas nacen, mueren y giran, así que la extrapolación sirve
@@ -31,14 +33,14 @@ const (
 	// NowcastZoom es el máximo del tier libre de Rain Viewer.
 	NowcastZoom = 7
 
-	ncCellKm   = 2.0 // lado de cada celda de la grilla
-	ncHalf     = 60  // celdas a cada lado del centro: 120 km
-	ncN        = 2*ncHalf + 1
-	ncHitKm    = 8.0  // "sobre tu zona": a menos de esto
-	ncMaxKmh   = 110  // velocidad máxima de búsqueda del desplazamiento
-	ncMinWet   = 12   // celdas con lluvia necesarias para estimar movimiento
-	ncMinScore = 0.35 // correlación mínima para creerle al movimiento
-	ncMaxETA   = 120  // minutos: más lejos que esto no extrapolamos
+	ncCellKm = 2.0 // lado de cada celda de la grilla
+	ncHalf   = 60  // celdas a cada lado del centro: 120 km
+	ncN      = 2*ncHalf + 1
+	ncHitKm  = 8.0 // "sobre tu zona": a menos de esto
+	ncMaxKmh = 110 // velocidad máxima de búsqueda del desplazamiento
+	ncMinWet = 12  // celdas con lluvia necesarias para estimar movimiento
+
+	ncMaxETA = 120 // minutos: más lejos que esto no extrapolamos
 
 	// NowcastStrong es el nivel de radar (ver render.RadarLevel) desde el que
 	// un eco cuenta como "núcleo fuerte"; el 4 es "intenso (posible granizo)".
@@ -91,7 +93,9 @@ type Nowcast struct {
 	NearDir   string // dónde está, visto desde el usuario: "SO"
 	NearLevel int    // 3 fuerte, 4 intenso
 
-	// Movimiento del conjunto de ecos.
+	Tracks []RadarTrack // encima, luego por llegada y finalmente por distancia
+
+	// Movimiento del núcleo más cercano.
 	Moving   bool
 	SpeedKmh float64
 	Toward   string // hacia dónde va: "NE"
@@ -118,6 +122,11 @@ func (n *Nowcast) Threat(now time.Time, within time.Duration) (level int, ok boo
 	}
 	if n.Approaching && n.ETA.Sub(now) <= within {
 		level, ok = max(level, n.ETALevel), true
+	}
+	for _, tr := range n.Tracks {
+		if !tr.ETA.IsZero() && tr.ETA.Sub(now) <= within {
+			level, ok = max(level, tr.ETALevel), true
+		}
 	}
 	return level, ok
 }
@@ -228,80 +237,67 @@ func gridFromImage(img *RadarImage, center geo.LatLon, level func(color.RGBA) in
 
 // Analyze recibe los cuadros del más viejo al más nuevo (al menos uno).
 func Analyze(grids []*RadarGrid) *Nowcast {
+	if len(grids) == 0 {
+		return &Nowcast{NoCoverage: true}
+	}
 	cur := grids[len(grids)-1]
 	nc := &Nowcast{Time: cur.Time, Frames: 1}
-
-	// Movimiento: contra el cuadro más viejo que tengamos (más separación en
-	// el tiempo = mejor resolución de velocidad con celdas de 2 km).
-	var vx, vy float64 // km/min, este y norte
-	if len(grids) > 1 {
-		old := grids[0]
-		if dt := cur.Time.Sub(old.Time).Minutes(); dt >= 5 && dt <= 45 {
-			if sx, sy, ok := bestShift(old, cur, dt); ok {
-				nc.Frames = len(grids)
-				vx, vy = float64(sx)*ncCellKm/dt, -float64(sy)*ncCellKm/dt // las filas crecen hacia el sur
-				nc.SpeedKmh = math.Hypot(vx, vy) * 60
-				if nc.SpeedKmh >= 5 {
-					nc.Moving = true
-					nc.Toward = bearing(vx, vy)
-				}
-			}
+	// No perder la base temporal si el radar publica cuadros muy seguidos.
+	selected := []*RadarGrid{cur}
+	for i := len(grids) - 2; i >= 0; i-- {
+		if cur.Time.Sub(grids[i].Time) > 45*time.Minute {
+			break
+		}
+		if selected[len(selected)-1].Time.Sub(grids[i].Time) >= 5*time.Minute {
+			selected = append(selected, grids[i])
 		}
 	}
-
-	nc.NearKm = math.Inf(1)
-	eta := math.Inf(1)
-	for j := range ncN {
-		for i := range ncN {
-			lv := int(cur.at(i, j))
-			if lv < NowcastStrong || !clustered(cur, i, j) {
-				continue
-			}
-			x, y := float64(i-ncHalf)*ncCellKm, float64(ncHalf-j)*ncCellKm
-			d := math.Hypot(x, y)
-			if d > ncHalf*ncCellKm {
-				continue
-			}
-			if d < nc.NearKm || (d == nc.NearKm && lv > nc.NearLevel) {
-				nc.Near, nc.NearKm, nc.NearLevel, nc.NearDir = true, d, lv, bearing(x, y)
-			}
-			if d <= ncHitKm {
-				nc.Overhead, nc.OverLevel = true, max(nc.OverLevel, lv)
-				continue
-			}
-			if !nc.Moving {
-				continue
-			}
-			// Máximo acercamiento de un punto que se mueve en línea recta:
-			// t* = -(p·v)/|v|², distancia mínima = |p + v·t*|.
-			v2 := vx*vx + vy*vy
-			t := -(x*vx + y*vy) / v2
-			if t <= 0 {
-				continue // se aleja
-			}
-			miss := math.Hypot(x+vx*t, y+vy*t)
-			if miss > ncHitKm {
-				continue
-			}
-			t -= math.Sqrt(ncHitKm*ncHitKm-miss*miss) / math.Sqrt(v2) // cuándo entra al radio
-			if t > ncMaxETA {
-				continue
-			}
-			switch {
-			case t < eta-10: // llega claramente antes: manda este
-				eta, nc.ETALevel, nc.FromDir = t, lv, bearing(x, y)
-			case t < eta+10: // parte del mismo frente: nos quedamos con el peor nivel
-				eta, nc.ETALevel = min(eta, t), max(nc.ETALevel, lv)
-			}
-			nc.Approaching = true
+	slices.Reverse(selected)
+	grids = selected
+	frames := make([]*coreFrame, len(grids))
+	links := make([][]coreMatch, len(grids))
+	for i, g := range grids {
+		frames[i] = splitCores(g)
+		if i > 0 {
+			links[i] = matchCores(frames[i-1], frames[i])
 		}
 	}
-	if !nc.Near {
-		nc.NearKm = 0
+	for j, c := range frames[len(frames)-1].cores {
+		vx, vy, count := motion(frames, links, j)
+		tr := projectCore(cur, c, vx, vy, count)
+		if tr.Level == 0 {
+			continue
+		}
+		nc.Tracks = append(nc.Tracks, tr)
+		nc.Frames = max(nc.Frames, count)
+		if !nc.Near || tr.Km < nc.NearKm || (tr.Km == nc.NearKm && tr.Level > nc.NearLevel) {
+			nc.Near, nc.NearKm, nc.NearDir, nc.NearLevel = true, tr.Km, tr.Dir, tr.Level
+			nc.Moving, nc.Toward, nc.SpeedKmh = tr.Toward != "", tr.Toward, tr.SpeedKmh
+		}
+		nc.OverLevel = max(nc.OverLevel, tr.OverLevel)
+		if !tr.ETA.IsZero() && (!nc.Approaching || tr.ETA.Before(nc.ETA) || (tr.ETA.Equal(nc.ETA) && tr.ETALevel > nc.ETALevel)) {
+			nc.Approaching, nc.ETA, nc.FromDir, nc.ETALevel = true, tr.ETA, tr.FromDir, tr.ETALevel
+		}
 	}
-	if nc.Approaching {
-		nc.ETA = cur.Time.Add(time.Duration(eta * float64(time.Minute)))
-	}
+	slices.SortStableFunc(nc.Tracks, func(a, b RadarTrack) int {
+		if a.OverLevel != b.OverLevel {
+			return cmp.Compare(b.OverLevel, a.OverLevel)
+		}
+		if a.ETA.IsZero() != b.ETA.IsZero() {
+			if a.ETA.IsZero() {
+				return 1
+			}
+			return -1
+		}
+		if !a.ETA.Equal(b.ETA) {
+			return a.ETA.Compare(b.ETA)
+		}
+		if a.ETALevel != b.ETALevel {
+			return cmp.Compare(b.ETALevel, a.ETALevel)
+		}
+		return cmp.Compare(a.Km, b.Km)
+	})
+	nc.Overhead = nc.OverLevel > 0
 	return nc
 }
 
@@ -317,48 +313,6 @@ func clustered(g *RadarGrid, i, j int) bool {
 		}
 	}
 	return n >= 2
-}
-
-// bestShift busca el corrimiento (en celdas) que mejor superpone `old` sobre
-// `cur`: prueba todos los posibles y se queda con el de mayor correlación
-// normalizada. Fuerza bruta: ~35x35 corrimientos x 121x121 celdas, unos ms.
-func bestShift(old, cur *RadarGrid, dtMin float64) (sx, sy int, ok bool) {
-	wet := func(g *RadarGrid) int {
-		n := 0
-		for _, c := range g.cells {
-			if c > 0 {
-				n++
-			}
-		}
-		return n
-	}
-	if wet(old) < ncMinWet || wet(cur) < ncMinWet {
-		return 0, 0, false
-	}
-	reach := int(math.Ceil(ncMaxKmh * dtMin / 60 / ncCellKm))
-	best := -1.0
-	for dy := -reach; dy <= reach; dy++ {
-		for dx := -reach; dx <= reach; dx++ {
-			var ab, aa, bb float64
-			for j := max(0, -dy); j < min(ncN, ncN-dy); j++ {
-				for i := max(0, -dx); i < min(ncN, ncN-dx); i++ {
-					a, b := float64(old.cells[j*ncN+i]), float64(cur.cells[(j+dy)*ncN+i+dx])
-					ab += a * b
-					aa += a * a
-					bb += b * b
-				}
-			}
-			if aa == 0 || bb == 0 {
-				continue
-			}
-			// Empate: preferimos el corrimiento más chico (lo más simple).
-			score := ab/math.Sqrt(aa*bb) - 1e-4*math.Hypot(float64(dx), float64(dy))
-			if score > best {
-				best, sx, sy = score, dx, dy
-			}
-		}
-	}
-	return sx, sy, best >= ncMinScore
 }
 
 // bearing: rumbo de un vector (este, norte) como punto cardinal.

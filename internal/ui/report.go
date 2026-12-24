@@ -34,7 +34,7 @@ const (
 
 var reportFields = []reportField{
 	fieldWhat: {Key: "que", Label: "Qué pasó",
-		Options: []string{"nada", "lluvia ligera", "lluvia fuerte", "lluvia y granizo", "solo granizo"}},
+		Options: []string{"nada", "lluvia ligera", "lluvia fuerte", "lluvia y granizo", "solo granizo", "truenos lejanos sin lluvia ni granizo"}},
 	fieldSize: {Key: "granizo_tamano", Label: "Granizo",
 		Options: []string{"pequeño (arveja, < 1 cm)", "mediano (moneda, 1–3 cm)", "grande (pelota de golf o más)"},
 		Values:  []string{"pequeño", "mediano", "grande"}},
@@ -55,7 +55,7 @@ type reportForm struct {
 }
 
 // hail: ¿lo elegido en "Qué pasó" incluye granizo?
-func (f reportForm) hail() bool { return f.val[fieldWhat] >= 3 }
+func (f reportForm) hail() bool { return f.val[fieldWhat] == 3 || f.val[fieldWhat] == 4 }
 
 // visible: el tamaño del granizo sólo se pregunta si cayó granizo.
 func (f reportForm) visible(i int) bool { return i != fieldSize || f.hail() }

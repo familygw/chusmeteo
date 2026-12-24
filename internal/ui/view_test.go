@@ -13,6 +13,7 @@ import (
 
 	"chusmeteo/internal/api"
 	"chusmeteo/internal/geo"
+	"chusmeteo/internal/locate"
 	"chusmeteo/internal/registro"
 	"chusmeteo/internal/sdr"
 
@@ -70,7 +71,7 @@ func fakeModel(w, h int, opts Options) Model {
 		m, _ = send(m, radarFrameMsg{fakeRadar(f)})
 	}
 	m, _ = send(m, alertsMsg{fakeAlerts()})
-	m, _ = send(m, hailMsg{fakeHail(fc)})
+	m, _ = send(m, hailMsg{m.loc, fakeHail(fc)})
 	m.now = time.Date(2026, 10, 24, 0, 12, 0, 0, time.Local)
 	m.view = opts.View
 	m.rx = nil
@@ -522,11 +523,11 @@ func TestRegistro(t *testing.T) {
 	// Llega un nowcast con una celda en camino: una entrada. El mismo estado de nuevo: ninguna.
 	nc := &api.Nowcast{Time: m.now.Add(-5 * time.Minute), Near: true, NearKm: 22, NearDir: "S", NearLevel: 4,
 		Moving: true, SpeedKmh: 45, Toward: "NE", Approaching: true, ETA: m.now.Add(13 * time.Minute), ETALevel: 4, FromDir: "S", DBZ: true}
-	m.cells.loc = "Córdoba"
+
 	var cmd tea.Cmd
-	m, cmd = send(m, nowMsg{nc: nc, loc: "Córdoba"})
+	m, cmd = send(m, nowMsg{nc: nc, loc: m.loc})
 	run(cmd)
-	m, cmd = send(m, nowMsg{nc: nc, loc: "Córdoba"})
+	m, cmd = send(m, nowMsg{nc: nc, loc: m.loc})
 	run(cmd)
 	// La persona abre el formulario desde el popup y anota: lluvia y granizo mediano, hace 15 min.
 	key := func(k string) {
@@ -624,5 +625,140 @@ func TestHailSummarySeparatesOfficialAndModel(t *testing.T) {
 	}
 	if w := lipgloss.Width(s); w > 38 {
 		t.Errorf("el resumen mide %d: se envolvería y dejaría un hueco negro", w)
+	}
+}
+
+func TestLocationChangeDropsOldForecast(t *testing.T) {
+	m := fakeModel(100, 35, Options{})
+	old, next := m.loc, m.loc
+	next.Longitude++
+	outlook := m.hail.outlook
+	m, _ = send(m, weatherMsg{loc: next, fc: m.fc})
+	m, _ = send(m, hailMsg{old, outlook})
+	m, _ = send(m, nowMsg{loc: old, nc: &api.Nowcast{Near: true}})
+	m, _ = send(m, obsMsg{old, []api.Station{{ICAO: "SACO"}}})
+	if m.hail.outlook != nil || m.cells.nc != nil || len(m.obs.st) > 0 {
+		t.Fatal("se mezclaron ciudades del mismo nombre")
+	}
+}
+
+func TestForecastLogWithoutAlert(t *testing.T) {
+	old := registro.Path
+	defer func() { registro.Path = old }()
+	registro.Path = filepath.Join(t.TempDir(), "registro.jsonl")
+	m := fakeModel(100, 35, Options{})
+	m.logged = make(map[string]bool)
+	m.hail.outlook = &api.HailOutlook{Hours: []api.HailHour{{Time: time.Date(2026, 12, 23, 18, 0, 0, 0, time.UTC)}}}
+	cmd := m.logForecast()
+	if cmd == nil || m.logForecast() != nil {
+		t.Fatal("se espera una sola entrada por hora")
+	}
+	cmd()
+	body, err := os.ReadFile(registro.Path)
+	if err != nil || !strings.Contains(string(body), `"2026-12-23T18:00":"NULO"`) {
+		t.Fatalf("registro: %s %v", body, err)
+	}
+}
+
+func TestLocalHailWithoutRadar(t *testing.T) {
+	for _, size := range sizes {
+		m := fakeModel(size[0], size[1], Options{})
+		m.city = locate.Token
+		m.showAlerts = true
+		m.cells.nc = &api.Nowcast{NoCoverage: true}
+		m.obs.st = []api.Station{{ICAO: "SACO", DistKm: 17, Dir: "NO", Time: m.now, ThunderAt: m.now.Add(-time.Hour)}}
+		h := api.HailHour{Time: m.now, Risk: api.HailHigh, Prob: 0.96, SHIP: 1.4, CAPE: 3340}
+		m.hail.outlook = &api.HailOutlook{Hours: []api.HailHour{h}, Max: h.Risk, Members: 80, MaxProb: h.Prob, Area: &api.HailArea{Time: h.Time, Center: h.Risk, Nearby: map[string]api.HailRisk{"N": api.HailLow, "E": api.HailHigh, "S": api.HailNone}}}
+		out := m.View()
+		for _, want := range []string{"Sin radar", "Riesgo máximo en tu ubicación", "96%", "podría ser grande", "N BAJO · E ALTO · S NULO · O s/d", "17 km al NO"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v falta %q\n%s", size, want, out)
+				break
+			}
+		}
+		if lipgloss.Width(out) != size[0] || lipgloss.Height(out) != size[1] {
+			t.Errorf("dimensiones %v", size)
+		}
+	}
+}
+
+func TestRadarTracksPopup(t *testing.T) {
+	m := fakeModel(80, 24, Options{})
+	m.showAlerts = true
+	t0 := m.now.Add(-10 * time.Minute)
+	frame := func(dt int) *api.RadarGrid {
+		return api.NewRadarGrid(t0.Add(time.Duration(dt)*time.Minute), func(e, n float64) int {
+			if math.Hypot(e+50-float64(dt), n) <= 6 {
+				return 4
+			}
+			if math.Hypot(e, n-20-0.6*float64(dt)) <= 10 {
+				return 3
+			}
+			return 0
+		})
+	}
+	m.cells.nc = api.Analyze([]*api.RadarGrid{frame(0), frame(10)})
+	out := m.View()
+	for _, want := range []string{"2 núcleos", "Intenso · 34 km al O · va al E a 60 km/h", "16 km al N · va al N a 36 km/h", "(26 min)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("falta %q\n%s", want, out)
+		}
+	}
+	radar := strings.Join(m.cellLines(34), "\n")
+	if !strings.Contains(radar, "16 km al N") || !strings.Contains(radar, "Desde el O") {
+		t.Fatalf("radar: %s", radar)
+	}
+}
+
+func TestLocalRiskAndLaterPeak(t *testing.T) {
+	old := registro.Path
+	defer func() { registro.Path = old }()
+	registro.Path = filepath.Join(t.TempDir(), "registro.jsonl")
+	m := fakeModel(110, 40, Options{})
+	m.logged = make(map[string]bool)
+	ref := time.Date(2026, 12, 22, 23, 0, 0, 0, time.UTC)
+	o := &api.HailOutlook{Max: api.HailHigh, MaxProb: 1, MaxSHIP: 2}
+	for i := range 27 {
+		h := api.HailHour{Time: ref.Add(time.Duration(i) * time.Hour), Risk: api.HailLow}
+		switch i {
+		case 5, 6, 7, 8:
+			h.Risk = api.HailModerate
+		case 19:
+			h.Risk, h.Prob, h.SHIP = api.HailHigh, 0.6, 1.1
+		case 23:
+			h.Risk, h.Prob, h.SHIP = api.HailHigh, 1, 2
+		case 25:
+			h.Risk = api.HailNone
+		}
+		o.Hours = append(o.Hours, h)
+	}
+	m.hail.outlook = o
+	out := strings.Join(m.popupLines(70), "\n")
+	for _, want := range []string{"22/12 a las 23 h ·  BAJO", "mañana 18 h", "mañana 22 h", "mañana 04–07 h · MODERADO"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("falta %q: %s", want, out)
+		}
+	}
+	cmd := m.logModels()
+	if cmd == nil {
+		t.Fatal("falta registro")
+	}
+	cmd()
+	body, err := os.ReadFile(registro.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"desde":"2026-12-23T18:00"`, `"hasta":"2026-12-23T18:00"`, `"riesgo":"ALTO"`, `"ensamble_max":0.6`, `"ship_max":1.1`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("falta %s en %s", want, body)
+		}
+	}
+}
+
+func TestDistantThunderReport(t *testing.T) {
+	m := fakeModel(80, 24, Options{}).openReport()
+	m, _ = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("6")})
+	if m.report.hail() || m.report.move(1).field != fieldWind || !strings.Contains(m.View(), "truenos lejanos sin lluvia ni granizo") {
+		t.Fatal("truenos lejanos no implican granizo")
 	}
 }

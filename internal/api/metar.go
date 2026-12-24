@@ -17,6 +17,7 @@ var metarURL = "https://aviationweather.gov/api/data/metar"
 // Station es una estación con lo observado en las últimas horas.
 type Station struct {
 	ICAO, Name string
+	Dir        string // rumbo desde la ubicación hasta el aeropuerto
 	DistKm     float64
 	Time       time.Time // último reporte
 	Raw        string
@@ -69,6 +70,11 @@ func GetStations(ctx context.Context, loc Location, radiusDeg float64) ([]Statio
 			name, _, _ := strings.Cut(r.Name, ",")
 			name, _, _ = strings.Cut(name, "/") // "Cordoba/Taravella Intl" -> "Cordoba": deja lugar para el tiempo presente
 			s = &Station{ICAO: r.ICAO, Name: name, DistKm: haversineKm(loc.Latitude, loc.Longitude, r.Lat, r.Lon)}
+			if s.DistKm >= 0.5 {
+				rad := math.Pi / 180
+				a, b, d := loc.Latitude*rad, r.Lat*rad, (r.Lon-loc.Longitude)*rad
+				s.Dir = bearing(math.Sin(d)*math.Cos(b), math.Cos(a)*math.Sin(b)-math.Sin(a)*math.Cos(b)*math.Cos(d))
+			}
 			by[r.ICAO] = s
 		}
 		if hasWx(r.Wx, "GR") || hasWx(r.Wx, "GS") {

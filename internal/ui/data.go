@@ -75,8 +75,7 @@ type radarState struct {
 	pos     int                        // frame que se muestra
 	playing bool
 	hold    int
-	pending int    // frames descargándose
-	loc     string // ciudad para la que se eligió el radar
+	pending int // frames descargándose
 	at      time.Time
 	tried   time.Time
 	loading bool // descargando el índice

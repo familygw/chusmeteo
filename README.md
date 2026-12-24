@@ -208,9 +208,16 @@ el eco fuerte sugiere granizo pero no lo confirma.
   **dBZ reales** (`getOHMCPalette`); desde 45 dBZ es núcleo fuerte y desde 55, intenso con
   granizo posible (`DBZLevel`). El 13/11/2026 pasó un núcleo de 55+ dBZ a menos de 8 km del
   sur de Córdoba capital con lluvia fuerte y sin granizo (isoterma de 0 °C a ~5100 m). Con zoom 7 (~1 km por píxel, 2x2 tiles) se arma una grilla de 2 km;
-  el desplazamiento entre cuadros sale de una correlación cruzada por fuerza bruta
-  (`bestShift`) y cada núcleo se extrapola en línea recta: si pasa a menos de 8 km, hay
-  hora estimada de llegada. Sirve para ~1 hora: las tormentas nacen, mueren y giran.
+  se agrupan píxeles fuertes contiguos y se sigue cada núcleo por separado
+  (`api/tracking.go`). Se comparan forma y distancia entre cuadros consecutivos,
+  con un límite de 110 km/h. Ambos núcleos deben elegirse mutuamente. Si la asociación
+  es ambigua o el núcleo acaba de aparecer, se muestra sin trayectoria. Cuando hay
+  tres cuadros compatibles se estima la velocidad con los tres. Ante un giro marcado
+  se usa el último tramo. Cada borde se proyecta en línea recta hasta un radio de 8 km.
+  F4 muestra hasta tres núcleos, primero los que están encima y después los que llegarían
+  antes. La barra avisa por llegadas dentro de la próxima hora. Las tormentas pueden
+  dividirse, fusionarse o disiparse. Las horas estimadas corresponden al eco de radar
+  y no confirman caída de granizo.
 - *Próximas 1–3 horas: avisos a corto plazo del SMN.* Vienen en el mismo feed CAP (carpeta
   `avisocortoplazo`, `urgency=Immediate`). Ahora se marcan (`Alert.ShortTerm`), van primero
   y el índice se consulta cada 3 min en vez de 10 (es un solo pedido; los XML se cachean).
@@ -220,8 +227,22 @@ el eco fuerte sugiere granizo pero no lo confirma.
   Cada uno da su riesgo con la heurística de antes más **SHIP** (Significant Hail Parameter
   del SPC: CAPE x humedad x gradiente térmico 700–500 hPa x frío a 500 hPa x cizalladura),
   y el riesgo final es el que sostienen **al menos dos** modelos (`consensus`). El ensamble
-  (GEFS + ECMWF, 80 miembros) dice qué fracción ve tormenta en cada tramo; si casi ninguno,
-  el riesgo baja un escalón. El tamaño probable sale de SHIP cuando se puede calcular.
+  (GEFS + ECMWF) muestra el máximo del tramo de la fracción de miembros con CAPE ≥ 500 J/kg
+  y lluvia ≥ 0,3 mm en la misma hora, con tolerancia de ±1 h. Sólo cuentan miembros con
+  ambos datos. Es una señal de tormenta, no una probabilidad de granizo. Con al menos 20
+  miembros válidos y menos del 10 % a favor, el riesgo moderado o alto baja un nivel,
+  salvo granizo explícito (96/99), que prevalece sobre el consenso. El tamaño probable sale de SHIP cuando se puede calcular.
+
+**Dónde hay riesgo (F4).** El máximo local corresponde a la zona de las coordenadas
+elegidas. Para la primera hora de ese máximo se comparan también cuatro puntos a unos
+25 km al norte, este, sur y oeste. Si el riesgo local es nulo durante las 48 h, se usa
+la primera hora disponible. La comparación usa los modelos sin el ajuste del ensamble,
+que sólo se consulta en el centro. Cada punto adicional consume cuota de Open-Meteo.
+Si falta un dato aparece `s/d`. Si falla la consulta conjunta, se reintenta sólo el centro.
+
+Los puntos representan áreas de los modelos. Un valor alto al este no indica que venga
+granizo desde el este. El radar permite estimar la trayectoria de núcleos fuertes cuando
+hay cobertura. En METAR, la distancia y el rumbo ubican el aeropuerto que hizo el reporte.
 
 **Ojo con Rain Viewer.** Al 13/11/2026 no incluye los radares argentinos: su máscara de
 cobertura deja afuera Córdoba, Rosario, Buenos Aires y Mendoza (sólo entra lo que alcanzan
@@ -247,9 +268,20 @@ algo se agrega un renglón JSON a `registro.jsonl` en el directorio de configura
 usuario (macOS: `~/Library/Application Support/chusmeteo/`): celda llegando o encima, aviso
 a corto plazo sobre la ciudad, riesgo moderado/alto de los modelos y granizo reportado por
 un aeropuerto. Con `F6` / `o` se abre un formulario para anotar lo que viste vos: qué pasó
-(nada, lluvia ligera, lluvia fuerte, lluvia y granizo, solo granizo), tamaño del granizo,
+(nada, lluvia ligera, lluvia fuerte, lluvia y granizo, solo granizo o truenos lejanos sin lluvia ni granizo), tamaño del granizo,
 viento y hace cuánto (`ui/report.go`). Cada renglón lleva una foto del estado (radar, isoterma, CAPE, SHIP,
 avisos), así se entiende solo. Para mirarlo: `jq -c '[.hora,.tipo,.datos.que]' registro.jsonl`.
+
+Las entradas nuevas de `modelos` usan el primer tramo del máximo de 24 h. Sus horarios,
+SHIP y ensamble corresponden al mismo tramo. En registros anteriores conviene consultar
+`riesgo_por_hora` porque el resumen podía combinar distintos períodos.
+
+Mientras la app está abierta, la primera respuesta de modelos por ubicación y hora de
+pronóstico de cada sesión agrega una entrada `pronostico`, incluso sin alerta.
+`hora` indica cuándo se registró y `datos.riesgo_por_hora` usa la hora local de la ciudad.
+Para evaluar un evento, usá sólo pronósticos anteriores al momento observado, descontando
+`hace_min` del reporte. Compará a igual anticipación y ubicación. Si hay duplicados por
+reinicio, conservá el primero por `datos.id`. La ausencia de reporte no equivale a «nada».
 
 ## Go para alguien que viene de Java
 

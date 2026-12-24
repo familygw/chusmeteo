@@ -255,12 +255,14 @@ func (m Model) cellLines(w int) []string {
 	default:
 		return append(lines, dimStyle.Render("Ninguna a menos de 120 km"))
 	}
-	if nc.Moving {
-		lines = append(lines, base.Render(truncate(fmt.Sprintf("Van al %s a %.0f km/h", nc.Toward, nc.SpeedKmh), w)))
+	if nc.Moving && !nc.Overhead {
+		lines = append(lines, base.Render(truncate(fmt.Sprintf("Va al %s a %.0f km/h", nc.Toward, nc.SpeedKmh), w)))
 	}
 	if nc.Approaching {
 		mins := max(int(nc.ETA.Sub(m.now).Minutes()), 0)
-		lines = append(lines, errStyle.Render(truncate(fmt.Sprintf("▲ Llegaría ~%s (en %d min)", nc.ETA.Local().Format("15:04"), mins), w)))
+		lines = append(lines, errStyle.Render(truncate(fmt.Sprintf("▲ Desde el %s ~%s (en %d min)", nc.FromDir, nc.ETA.Local().Format("15:04"), mins), w)))
+	} else if len(nc.Tracks) > 1 {
+		lines = append(lines, dimStyle.Render(fmt.Sprintf("%d núcleos · detalle en F4", len(nc.Tracks))))
 	} else if !nc.Overhead && nc.Moving {
 		lines = append(lines, dimStyle.Render("Ninguna apunta a tu zona"))
 	}

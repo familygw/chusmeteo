@@ -216,21 +216,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case weatherMsg:
+		if m.loc != msg.loc {
+			m.hail, m.obs, m.cells = hailState{}, obsState{}, nowState{}
+			m.logCell = ""
+			m.radar = radarState{playing: m.radar.playing}
+		}
 		m.loc, m.fc = msg.loc, msg.fc
 		m.state = stateReady
 		m.err = nil
 		m.updated = time.Now()
 		m.gen++
-		// Con la ubicación confirmada, pedimos el granizo de ICON para ese punto.
-		if m.obs.loc != msg.loc.Name {
-			m.obs = obsState{loc: msg.loc.Name}
-		}
-		if m.radar.loc != msg.loc.Name { // otra ciudad = quizás otro radar: se vuelve a elegir
-			m.radar = radarState{playing: m.radar.playing, loc: msg.loc.Name}
-		}
-		if m.cells.loc != msg.loc.Name { // la grilla del radar está centrada en la ciudad
-			m.cells = nowState{loc: msg.loc.Name}
-		}
 		m, ocmd := m.ensureObs()
 		m, ncmd := m.ensureNow()
 		m, dcmd := m.ensureData() // el radar esperaba la ubicación para elegir cuál usar
@@ -288,22 +283,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case obsMsg:
-		m.obs = obsState{st: msg.st, loc: m.obs.loc, at: time.Now(), tried: m.obs.tried}
+		if msg.loc != m.loc {
+			return m, nil
+		}
+		m.obs = obsState{st: msg.st, at: time.Now(), tried: m.obs.tried}
 		return m, m.logObs()
 
 	case obsErrMsg:
+		if msg.loc != m.loc {
+			return m, nil
+		}
 		m.obs.loading, m.obs.err = false, msg.err
 		return m, nil
 
 	case nowMsg:
-		if msg.loc == m.cells.loc { // si cambió la ciudad mientras bajaba, se descarta
-			m.cells = nowState{nc: msg.nc, grids: msg.grids, loc: msg.loc, at: time.Now(), tried: m.cells.tried}
+		if msg.loc == m.loc { // si cambió la ciudad mientras bajaba, se descarta
+			m.cells = nowState{nc: msg.nc, grids: msg.grids, at: time.Now(), tried: m.cells.tried}
 			return m.logCells()
 		}
 		return m, nil
 
 	case nowErrMsg:
-		if msg.loc == m.cells.loc {
+		if msg.loc == m.loc {
 			m.cells.loading, m.cells.err = false, msg.err
 		}
 		return m, nil
@@ -313,10 +314,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case hailMsg:
+		if msg.loc != m.loc {
+			return m, nil
+		}
 		m.hail = hailState{outlook: msg.o}
-		return m, m.logModels()
+		return m, tea.Batch(m.logModels(), m.logForecast())
 
 	case hailErrMsg:
+		if msg.loc != m.loc {
+			return m, nil
+		}
 		m.hail.err = msg.err // conservamos el último outlook bueno, si había
 		return m, nil
 
