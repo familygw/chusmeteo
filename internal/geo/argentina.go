@@ -258,3 +258,23 @@ func (p Projection) DegPerPixel() float64 { return 1 / p.scale }
 
 // PixelsPerDegree es la escala (útil para decidir cuánto detalle dibujar).
 func (p Projection) PixelsPerDegree() float64 { return p.scale }
+
+// DoubleX divide cada píxel en dos mitades sin cambiar el área geográfica.
+func (p Projection) DoubleX() Projection {
+	p.W *= 2
+	p.k *= 2
+	return p
+}
+
+// Zoom mantiene la ventana dentro del área original y acerca la vista al
+// punto elegido. Cerca de un borde, el punto queda desplazado del centro.
+func (p Projection) Zoom(at LatLon, factor float64) Projection {
+	if factor <= 1 {
+		return p
+	}
+	lat, lon := float64(p.H)/p.scale, float64(p.W)/(p.scale*p.k)
+	p.north -= max(0, min(p.north-at.Lat-lat/(2*factor), lat-lat/factor))
+	p.west += max(0, min(at.Lon-p.west-lon/(2*factor), lon-lon/factor))
+	p.scale *= factor
+	return p
+}

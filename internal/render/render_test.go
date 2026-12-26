@@ -118,3 +118,45 @@ func TestLabel(t *testing.T) {
 		t.Errorf("etiquetas mal: %q", out)
 	}
 }
+
+func TestQuadrantPatterns(t *testing.T) {
+	for pattern := range 16 {
+		var px [4]Color
+		for i := range px {
+			px[i] = Water
+			if pattern&(1<<i) != 0 {
+				px[i] = Yellow
+			}
+		}
+		bg, fg, mask := tile(px, false)
+		for i, want := range px {
+			got := bg
+			if mask&(1<<i) != 0 {
+				got = fg
+			}
+			if got != want {
+				t.Fatalf("cuadrantes %04b, píxel %d", pattern, i)
+			}
+		}
+	}
+}
+
+func TestPixelRadarPreservesEcho(t *testing.T) {
+	p := geo.NewProjection(100, 160)
+	city := geo.Cities[4]
+	x, y := p.ToPixel(city.LatLon)
+	raw := New(p.W*2, p.H, LandDim)
+	raw.Set(2*x, y, LCyan)
+	raw.Set(2*x+1, y, Yellow)
+	raw.Set(2*x+1, y^1, LRed)
+	raw.Set(2*(x+2), y, LBlue)
+	c := PackMap(raw, true)
+	if c.At(x, y) != LRed {
+		t.Fatal("se perdió el máximo al reducir colores")
+	}
+	c.Mark(x, y, Mark{Rune: '◘'})
+	CityLabel(c, p, city, true)
+	if !strings.Contains(c.String(), "◘") || strings.ContainsAny(c.String(), "COR") {
+		t.Fatal("la etiqueta tapa un eco o falta la marca")
+	}
+}

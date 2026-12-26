@@ -7,16 +7,15 @@ import (
 	"chusmeteo/internal/geo"
 )
 
-// Colores del mapa base (fondo de CRT: mar negro, vecinos apagados).
+// Paleta del mapa base. Los tonos apagados dejan los colores vivos para los datos.
 const (
-	Water    Color = Black
-	Neighbor Color = DarkGray // se dibuja tramado: 1 de cada 4 píxeles
-	LandDim  Color = DarkGray // Argentina sin datos
-	Border   Color = "#3A3A3A"
+	Water    Color = "#08182C"
+	Neighbor Color = "#25374B"
+	LandDim  Color = "#497266" // Argentina sin datos
+	Shore    Color = "#154365"
 )
 
-// DetailScale: desde cuántos píxeles por grado vale la pena dibujar límites
-// provinciales y etiquetas. Con menos, las líneas taparían todo.
+// DetailScale indica cuándo hay espacio para los códigos de ciudad.
 const DetailScale = 2.4
 
 // Regions es el "raster" de regiones: para cada píxel, en qué país y
@@ -64,6 +63,10 @@ func RegionsFor(p geo.Projection) *Regions {
 			r.Country[y*p.W+x], r.Province[y*p.W+x] = int8(c), int8(pr)
 		}
 	}
+	// Los cambios de tamaño y de ubicación producen proyecciones distintas.
+	if len(regionCache) >= 12 {
+		clear(regionCache)
+	}
 	regionCache[k] = r
 	return r
 }
@@ -72,21 +75,21 @@ func RegionsFor(p geo.Projection) *Regions {
 func paint(p geo.Projection, land func(x, y int) Color) *Canvas {
 	r := RegionsFor(p)
 	c := New(p.W, p.H, Water)
-	detail := p.PixelsPerDegree() >= DetailScale
+	detail := p.PixelsPerDegree() >= 2.0
 	for y := 0; y < p.H; y++ {
 		for x := 0; x < p.W; x++ {
 			i := y*p.W + x
 			switch {
 			case r.Country[i] < 0:
-				// mar: queda el fondo
-			case !r.arg(i):
-				// Países vecinos: grilla de puntos, el "gris al 25%" de los
-				// gráficos de 16 colores. Se ve igual en cualquier terminal.
-				if x%2 == 0 && y%2 == 0 {
-					c.Pix[i] = Neighbor
+				// Franja costera de un píxel en el agua.
+				if (x > 0 && r.Country[i-1] >= 0) || (x+1 < r.W && r.Country[i+1] >= 0) ||
+					(y > 0 && r.Country[i-r.W] >= 0) || (y+1 < r.H && r.Country[i+r.W] >= 0) {
+					c.Pix[i] = Shore
 				}
+			case !r.arg(i):
+				c.Pix[i] = Neighbor
 			case detail && r.border(x, y):
-				c.Pix[i] = Darken(land(x, y), 0.45)
+				c.Pix[i] = Darken(land(x, y), 0.24)
 			default:
 				c.Pix[i] = land(x, y)
 			}
@@ -95,7 +98,7 @@ func paint(p geo.Projection, land func(x, y int) Color) *Canvas {
 	return c
 }
 
-// Outline dibuja el mapa sin datos: Argentina en gris, vecinos apagados.
+// Outline dibuja la base geográfica sin datos meteorológicos.
 func Outline(p geo.Projection) *Canvas {
 	return paint(p, func(int, int) Color { return LandDim })
 }
@@ -141,14 +144,15 @@ func RadarMap(p geo.Projection, img *api.RadarImage) *Canvas {
 		return c
 	}
 	step := p.DegPerPixel() / 3
+	lonStep := (p.ToLatLon(1, 0).Lon - p.ToLatLon(0, 0).Lon) / 3
 	for y := 0; y < p.H; y++ {
 		for x := 0; x < p.W; x++ {
 			center := p.ToLatLon(x, y)
-			k := math.Cos(center.Lat * math.Pi / 180)
+
 			best := 0
 			for dy := -1; dy <= 1; dy++ {
 				for dx := -1; dx <= 1; dx++ {
-					pt := geo.LatLon{Lat: center.Lat + float64(dy)*step, Lon: center.Lon + float64(dx)*step/k}
+					pt := geo.LatLon{Lat: center.Lat + float64(dy)*step, Lon: center.Lon + float64(dx)*lonStep}
 					best = max(best, img.Level(pt, RadarLevel))
 				}
 			}
@@ -160,12 +164,8 @@ func RadarMap(p geo.Projection, img *api.RadarImage) *Canvas {
 	return c
 }
 
-// MarkCity pone un carácter (y opcionalmente una etiqueta) en una coordenada.
-// La etiqueta sólo se dibuja con escala suficiente y si no se pisa con otra.
-func MarkCity(c *Canvas, p geo.Projection, pt geo.LatLon, m Mark, label string) {
+// MarkCity ubica el punto antes de reservar espacio para las etiquetas.
+func MarkCity(c *Canvas, p geo.Projection, pt geo.LatLon, symbol rune) {
 	x, y := p.ToPixel(pt)
-	c.Mark(x, y, m)
-	if label != "" && p.PixelsPerDegree() >= DetailScale {
-		c.Label(x+1, y, label)
-	}
+	c.Mark(x, y, Mark{Rune: symbol})
 }

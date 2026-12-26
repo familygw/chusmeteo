@@ -7,7 +7,7 @@ Hobby + excusa para aprender Go.
 
 > **In English.** chusmeteo is a weather app for Argentina that runs in your terminal and
 > looks like a 90s DOS program: 16 VGA colours, box-drawing dialogs and maps drawn with
-> half-block "pixels". It shows current conditions and a 7-day forecast, a temperature map
+> four pixel-art quadrants per cell. It shows current conditions and a 7-day forecast, a temperature map
 > of the country, and animated weather radar. It is a hobby project written in Go with
 > [Bubble Tea](https://github.com/charmbracelet/bubbletea), and the code is commented as a
 > Go tutorial for people coming from Java.
@@ -52,6 +52,16 @@ zona del SMN y el riesgo de los modelos quedan fijos, sin titilar (`⚠ AVISO SM
 `⚠ GRANIZO?`): son el contexto del día, y las alertas por zona nombran el granizo siempre.
 Si viene un núcleo intenso pero la isoterma de 0 °C está por encima de 4600 m, el popup
 dice "lluvia muy intensa; granizo poco probable".
+
+**Pixel art en mapa y radar.** Cada carácter tiene cuatro cuadrantes de color
+(`▘ ▝ ▖ ▗`). Se dibuja el doble de columnas de píxeles en el mismo espacio y la paleta
+distingue el mar, la costa y los países vecinos. La terminal admite dos colores por celda.
+Cuando coinciden más colores, el radar conserva el eco más intenso. Las etiquetas que
+taparían precipitación se ocultan. Usá una fuente monoespaciada con bloques Unicode.
+
+Con `z` alternás entre ×1, ×2 y ×4 alrededor de la ubicación elegida. El zoom vuelve a
+muestrear los mismos datos y respeta los bordes del mapa. La resolución de origen de
+la grilla meteorológica y del radar se mantiene. El ruido desaparece al terminar la recepción.
 
 Las vistas de mapa "se reciben" como en una PC de los 90 conectada a una antena:
 la imagen baja línea por línea, con estática, franjas de sincronismo a la izquierda,
@@ -104,6 +114,7 @@ O con `make`: `make run`, `make test`, `make build`, `make build-all`.
 | `F5` / `r`       | Refrescar ahora                                     |
 | `a`              | Repetir la recepción del satélite                   |
 | `Espacio`        | Radar: play / pausa                                 |
+| `z`              | Zoom en el mapa y el radar (×1, ×2, ×4)             |
 | `←` `→`          | Mapa: hora del pronóstico · Radar: cuadro anterior / siguiente |
 | `Esc`            | Saltear la recepción · cerrar ayuda                 |
 | `F1` / `?`       | Ayuda                                               |
@@ -125,7 +136,7 @@ internal/
             (índice, tiles en paralelo, Web Mercator), códigos WMO
   geo/      países y provincias (Natural Earth, embebido con go:embed), ciudades, proyección
             data/sudamerica.json lo genera tools/nedata/extract.py
-  render/   lienzo de medios bloques (▀), paletas, tramado Bayer, mapas, gráfico horario
+  render/   lienzo de medios bloques y cuadrantes, paletas, tramado Bayer, mapas, gráfico horario
   fx/       efecto de recepción APT: barrido, estática, sincronismo, Doppler
   ui/       modelo/Update (model.go), datos y comandos (data.go), vistas (view.go, mapview.go, satview.go),
             avisos, nowcast y popup de granizo (alerts.go)

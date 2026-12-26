@@ -339,6 +339,7 @@ func (m Model) helpView() string {
 		key("F6  o", "Anotar qué pasó en tu zona (registro de aciertos)"),
 		key("F5  r", "Refrescar ahora (clima 15 min, mapa 30, radar 10)"),
 		key("a", "Repetir la recepción del satélite"),
+		key("z", "Mapa y radar · zoom en tu ubicación ×1 / ×2 / ×4"),
 		key("Esp  p", "Radar: play / pausa"),
 		key("←  →", "Mapa: hora del pronóstico · Radar: cuadro anterior / siguiente"),
 	}

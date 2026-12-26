@@ -112,6 +112,7 @@ type Model struct {
 	gen     int
 
 	// mapa y radar (vistas 2 y 3)
+	zoom  int // 0,1,2 equivalen a 1x, 2x, 4x
 	grid  gridState
 	radar radarState
 	sat   satState
@@ -399,6 +400,10 @@ func (m Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.reload()
 		}
 		return m.forceRefresh()
+	case "z":
+		if m.view == viewMap || m.view == viewRadar {
+			m.zoom = (m.zoom + 1) % 3
+		}
 	case "a": // repetir la recepción
 		if m.view != viewWeather {
 			return m.startReception()

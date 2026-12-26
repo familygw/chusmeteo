@@ -116,3 +116,25 @@ func abs(v float64) float64 {
 	}
 	return v
 }
+
+func TestMapSamplingAndZoom(t *testing.T) {
+	p := NewProjection(50, 80)
+	at := Cities[4].LatLon
+	zoom := p.Zoom(at, 2)
+	x, y := zoom.ToPixel(at)
+	if x < zoom.W/2-1 || x > zoom.W/2+1 || y < zoom.H/2-1 || y > zoom.H/2+1 {
+		t.Fatalf("centro %d,%d", x, y)
+	}
+	for _, p := range []Projection{p, zoom, p.Zoom(Cities[11].LatLon, 4)} {
+		fine := p.DoubleX()
+		if fine.W != 2*p.W || fine.H != p.H {
+			t.Fatal("dimensiones")
+		}
+		for i := range fine.W {
+			x, y := p.ToPixel(fine.ToLatLon(i, 12))
+			if x != i/2 || y != 12 {
+				t.Fatalf("muestra %d fuera de celda: %d,%d", i, x, y)
+			}
+		}
+	}
+}

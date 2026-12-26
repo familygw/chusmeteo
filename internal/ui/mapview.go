@@ -38,22 +38,39 @@ func (m Model) mapProjection() geo.Projection {
 // detailed: ¿hay lugar para la columna de datos extendida?
 func (m Model) detailed(rightW int) bool { return rightW >= 44 && m.contentH() >= 30 }
 
-// mapCanvas compone: mapa base -> ciudades -> efecto APT -> marco.
-func (m Model) mapCanvas(base *render.Canvas, p geo.Projection) *render.Canvas {
-	for _, c := range geo.Cities {
-		render.MarkCity(base, p, c.LatLon, render.Mark{Rune: '•'}, c.Short)
+func (m Model) zoomMap(p geo.Projection) geo.Projection {
+	return p.Zoom(m.cityPoint(), float64(int(1)<<m.zoom))
+}
+
+// El raster duplica las columnas. Las etiquetas conservan la escala de la
+// terminal y se agregan después de la recepción para mantenerlas legibles.
+func (m Model) mapCanvas(raw *render.Canvas, p geo.Projection) *render.Canvas {
+	if m.rx != nil {
+		raw = fx.Apply(raw, m.rx)
 	}
-	if m.state == stateReady {
-		sel := geo.LatLon{Lat: m.loc.Latitude, Lon: m.loc.Longitude}
-		x, y := p.ToPixel(sel)
-		if x >= 0 && y >= 0 && x < p.W && y < p.H {
-			render.MarkCity(base, p, sel, render.Mark{Rune: '◘'}, "")
+	radar := m.view == viewRadar
+	c := render.PackMap(raw, radar)
+	visible := func(pt geo.LatLon) bool {
+		_, y := p.ToPixel(pt)
+		return m.rx == nil || y <= m.rx.Line
+	}
+	for _, city := range geo.Cities {
+		if visible(city.LatLon) {
+			render.MarkCity(c, p, city.LatLon, '•')
+		}
+	}
+	if m.state == stateReady && visible(m.cityPoint()) {
+		render.MarkCity(c, p, m.cityPoint(), '◘')
+	}
+	for _, city := range geo.Cities {
+		if visible(city.LatLon) {
+			render.CityLabel(c, p, city, radar)
 		}
 	}
 	if m.opts.NoFX {
-		return base
+		return c
 	}
-	return fx.Frame(fx.Apply(base, m.rx))
+	return fx.Frame(c)
 }
 
 // rightWidth: el ancho de la columna de datos para un mapa de c.W columnas.
@@ -103,12 +120,12 @@ func bar(v, lo, hi float64, width int, col lipgloss.Color) string {
 // --- Vista 2: mapa de temperaturas ---
 
 func (m Model) tempMapView() string {
-	p := m.mapProjection()
+	p := m.zoomMap(m.mapProjection())
 	var baseMap *render.Canvas
 	if m.grid.pts != nil {
-		baseMap = render.TempMap(p, m.grid.points())
+		baseMap = render.TempMap(p.DoubleX(), m.grid.points())
 	} else {
-		baseMap = render.Outline(p)
+		baseMap = render.Outline(p.DoubleX())
 	}
 	c := m.mapCanvas(baseMap, p)
 	rightW := m.rightWidth(c)
@@ -130,7 +147,7 @@ func (m Model) tempMapView() string {
 	default:
 		l1, l2 := m.receptionLines(dimStyle.Render("■ RECEPCIÓN OK · " + m.grid.at.Format("15:04")))
 		if l2 == "" {
-			l2 = dimStyle.Render(fmt.Sprintf("Grilla %.1f° · %d puntos", gridStep, len(m.grid.pts)))
+			l2 = dimStyle.Render(fmt.Sprintf("Grilla %.1f° · %d puntos · Z ×%d", gridStep, len(m.grid.pts), 1<<m.zoom))
 		}
 		info = []string{title, l1, l2, ""}
 		info = append(info, tempLegend()...)
@@ -270,8 +287,8 @@ func (m Model) cellLines(w int) []string {
 }
 
 func (m Model) radarView() string {
-	p := m.radarProjection()
-	c := m.mapCanvas(render.RadarMap(p, m.radar.current()), p)
+	p := m.zoomMap(m.radarProjection())
+	c := m.mapCanvas(render.RadarMap(p.DoubleX(), m.radar.current()), p)
 	rightW := m.rightWidth(c)
 	r := m.radar
 	local := r.idx != nil && r.idx.Area != nil
@@ -330,7 +347,7 @@ func (m Model) radarView() string {
 		if r.err != nil {
 			info = append(info, errStyle.Render(truncate("▲ "+r.err.Error(), rightW)))
 		}
-		info = append(info, dimStyle.Render("ESPACIO play/pausa · ←/→"), "")
+		info = append(info, dimStyle.Render(fmt.Sprintf("ESPACIO play/pausa · ←/→ · Z ×%d", 1<<m.zoom)), "")
 		if local {
 			info = append(info,
 				labelStyle.Render("Radar: OHMC Córdoba"), // atribución
